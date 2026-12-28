@@ -27,8 +27,7 @@ jobs:
           playwright install --with-deps chromium
 
       - name: Run Scraper
-        run: python scrape.py
-
+        run: python UpdatedScript.py
       - name: Commit and Push Updated NAV
         run: |
           git config --global user.name 'github-actions[bot]'
