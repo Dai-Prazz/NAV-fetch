@@ -34,10 +34,18 @@ jobs:
           git config --global user.name 'github-actions[bot]'
           git config --global user.email 'github-actions[bot]@users.noreply.github.com'
           git status
-          git add ssis_nav.txt nfcf_nav.txt ssf_nav.txt
+
+          for f in ssis_nav.txt nfcf_nav.txt ssf_nav.txt; do
+            if [ -f "$f" ]; then
+              git add "$f"
+            else
+              echo "Skipping missing file: $f"
+            fi
+          done
+
           if git diff --cached --quiet; then
             echo "No changes to commit"
           else
-            git commit -m "Automated daily NAV update (SSIS, NFCF, SSF)"
+            git commit -m "Automated daily NAV update"
             git push
           fi
