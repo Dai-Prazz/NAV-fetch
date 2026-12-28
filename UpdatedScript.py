@@ -4,11 +4,15 @@ from bs4 import BeautifulSoup
 from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
 from playwright.sync_api import sync_playwright
 
+NFCF_DETAIL_URL = (
+    "https://nabilinvest.com.np/investment-banking/mutual-funds/nabil-flexi-cap-fund/"
+)
+
 
 @dataclass(frozen=True)
 class NavTarget:
     code: str
-    url: str
+    urls: tuple[str, ...]
     output_file: str
     wait_selector: str
     href_contains: str | None = None
@@ -19,7 +23,7 @@ class NavTarget:
 TARGETS = [
     NavTarget(
         code="SSIS",
-        url="https://www.siddharthacapital.com/",
+        urls=("https://www.siddharthacapital.com/",),
         output_file="ssis_nav.txt",
         wait_selector=".current-nav-value, .current-nav",
         title_match="SSIS",
@@ -27,7 +31,7 @@ TARGETS = [
     ),
     NavTarget(
         code="NFCF",
-        url="https://nabilinvest.com.np/",
+        urls=("https://nabilinvest.com.np/", NFCF_DETAIL_URL),
         output_file="nfcf_nav.txt",
         wait_selector=".current-nav-value",
         href_contains="nabil-flexi-cap-fund",
@@ -36,7 +40,7 @@ TARGETS = [
     ),
     NavTarget(
         code="SSF",
-        url="https://www.siddharthacapital.com/",  # Update if SSF lives on another page
+        urls=("https://www.siddharthacapital.com/",),
         output_file="ssf_nav.txt",
         wait_selector=".current-nav-value, .current-nav",
         href_contains="ssf",
@@ -46,102 +50,91 @@ TARGETS = [
 ]
 
 
-def extract_nav(html: str, target: NavTarget) -> float | None:
-    soup = BeautifulSoup(html, "html.parser")
-    container = None
-
-    # 1. Match by anchor href (handles Nabil-style <a> tickers)
-    if target.href_contains:
-        for anchor in soup.find_all("a", href=True):
-            if target.href_contains.lower() in anchor["href"].lower():
-                container = anchor
-                break
-
-    # 2. Match by .current-nav container + title (handles Siddhartha-style divs)
-    if container is None and target.title_match:
-        for box in soup.find_all(["div", "a"], class_="current-nav"):
-            title_elem = box.find(class_="current-nav-title")
-            if title_elem and target.title_match in title_elem.get_text():
-                container = box
-                break
-
-    # 3. Fallback: search title text directly
-    if container is None and target.title_match:
-        title_node = soup.find(
-            string=lambda t: t and target.title_match in t
-        )
-        if title_node:
-            container = title_node.find_parent(["a", "div"]) or title_node.parent
-
-    if container is None:
-        return None
-
+def _parse_nav_from_container(container) -> float | None:
     value_elem = container.find(class_="current-nav-value")
     if not value_elem:
         return None
-
     match = re.search(r"\d+(?:\.\d+)?", value_elem.get_text(strip=True))
     return float(match.group(0)) if match else None
 
 
-def dump_debug_snippet(code: str, html: str) -> None:
+def extract_nav(html: str, target: NavTarget) -> float | None:
     soup = BeautifulSoup(html, "html.parser")
-    snippets = [
-        el.get_text(" ", strip=True)
-        for el in soup.select("a[href*='nav'], a[href*='fund'], .current-nav, .current-nav-value")
-    ][:10]
-    print(f"[DEBUG {code}] html_len={len(html)} sample_matches={snippets}")
+
+    # 1. Anchor with matching href AND a .current-nav-value child (skips menu links)
+    if target.href_contains:
+        for anchor in soup.find_all("a", href=True):
+            if target.href_contains.lower() in anchor["href"].lower():
+                nav = _parse_nav_from_container(anchor)
+                if nav is not None:
+                    return nav
+
+    # 2. Any .current-nav-* anchor/div whose title matches (handles href="#" tickers)
+    if target.title_match:
+        for box in soup.find_all(["a", "div"]):
+            title_elem = box.find(class_="current-nav-title")
+            if title_elem and target.title_match.lower() in title_elem.get_text().lower():
+                nav = _parse_nav_from_container(box)
+                if nav is not None:
+                    return nav
+
+    # 3. Detail-page text fallback for NFCF
+    if target.code == "NFCF":
+        text = " ".join(soup.get_text(" ", strip=True).split())
+        for pattern in (
+            r"NFCF\s+(?:Daily|Current)\s+NAV\s*:?\s*(\d+(?:\.\d+)?)",
+            r"NAV\s+as\s+on\s+\d{4}-\d{2}-\d{2}\s+NAV\s+(\d+(?:\.\d+)?)",
+        ):
+            m = re.search(pattern, text, re.IGNORECASE)
+            if m:
+                return float(m.group(1))
+
+    return None
 
 
 def main() -> None:
-    html_by_url: dict[str, str | None] = {}
+    html_cache: dict[str, str] = {}
     missing_required: list[str] = []
 
     with sync_playwright() as p:
         browser = p.chromium.launch(headless=True)
         context = browser.new_context(
+            viewport={"width": 1440, "height": 900},
             user_agent=(
                 "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
                 "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
-            )
+            ),
         )
         page = context.new_page()
 
         for target in TARGETS:
-            if target.url in html_by_url:
-                continue
-            try:
-                page.goto(target.url, wait_until="domcontentloaded", timeout=45000)
-                page.wait_for_selector(target.wait_selector, timeout=20000)
-                page.wait_for_timeout(1500)
-                html_by_url[target.url] = page.content()
-            except PlaywrightTimeoutError:
-                print(f"Timeout waiting for selector on {target.url}; capturing partial HTML.")
-                html_by_url[target.url] = page.content()
-            except Exception as exc:
-                print(f"Failed to load {target.url}: {exc}")
-                html_by_url[target.url] = None
+            nav: float | None = None
+            for url in target.urls:
+                if url not in html_cache:
+                    try:
+                        page.goto(url, wait_until="domcontentloaded", timeout=45000)
+                        page.wait_for_selector(target.wait_selector, timeout=20000)
+                        page.wait_for_load_state("networkidle", timeout=10000)
+                    except PlaywrightTimeoutError:
+                        pass
+                    except Exception as exc:
+                        print(f"[{target.code}] error loading {url}: {exc}")
+                        continue
+                    html_cache[url] = page.content()
+
+                nav = extract_nav(html_cache[url], target)
+                if nav is not None:
+                    with open(target.output_file, "w", encoding="utf-8") as f:
+                        f.write(f"{nav}\n")
+                    print(f"Wrote {target.code} NAV ({nav}) from {url} -> {target.output_file}")
+                    break
+
+            if nav is None:
+                print(f"Could not locate {target.code} NAV across {target.urls}")
+                if target.required:
+                    missing_required.append(target.code)
 
         browser.close()
-
-    for target in TARGETS:
-        html = html_by_url.get(target.url)
-        if not html:
-            print(f"No HTML available for {target.code} ({target.url})")
-            if target.required:
-                missing_required.append(target.code)
-            continue
-
-        nav = extract_nav(html, target)
-        if nav is not None:
-            with open(target.output_file, "w", encoding="utf-8") as f:
-                f.write(f"{nav}\n")
-            print(f"Wrote {target.code} NAV ({nav}) -> {target.output_file}")
-        else:
-            print(f"Could not locate {target.code} NAV on {target.url}")
-            dump_debug_snippet(target.code, html)
-            if target.required:
-                missing_required.append(target.code)
 
     if missing_required:
         raise SystemExit(f"Missing required NAV targets: {', '.join(missing_required)}")
