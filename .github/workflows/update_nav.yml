@@ -1,9 +1,9 @@
-name: Daily SSIS NAV Update
+name: Daily NAV Update
 
 on:
   schedule:
     - cron: '3 4 * * *'
-  workflow_dispatch: 
+  workflow_dispatch:
 
 permissions:
   contents: write
@@ -28,11 +28,16 @@ jobs:
 
       - name: Run Scraper
         run: python UpdatedScript.py
-      - name: Commit and Push Updated NAV
+
+      - name: Commit and Push Updated NAVs
         run: |
           git config --global user.name 'github-actions[bot]'
           git config --global user.email 'github-actions[bot]@users.noreply.github.com'
           git status
-          git add nav.txt
-          git commit -m "Automated daily SSIS NAV update" || echo "No changes to commit"
-          git push
+          git add ssis_nav.txt nfcf_nav.txt ssf_nav.txt
+          if git diff --cached --quiet; then
+            echo "No changes to commit"
+          else
+            git commit -m "Automated daily NAV update (SSIS, NFCF, SSF)"
+            git push
+          fi
