@@ -1,6 +1,8 @@
 import re
 from dataclasses import dataclass
 from bs4 import BeautifulSoup
+from playwright.sync_api import Error as PlaywrightError
+from playwright.sync_api import Page
 from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
 from playwright.sync_api import sync_playwright
 
@@ -50,6 +52,23 @@ TARGETS = [
 ]
 
 
+def safe_page_content(page: Page, attempts: int = 5) -> str | None:
+    for attempt in range(1, attempts + 1):
+        try:
+            page.wait_for_load_state("load", timeout=10000)
+        except PlaywrightTimeoutError:
+            pass
+
+        try:
+            return page.content()
+        except PlaywrightError as exc:
+            if "navigating and changing the content" in str(exc) and attempt < attempts:
+                page.wait_for_timeout(1000 * attempt)
+                continue
+            raise
+    return None
+
+
 def _parse_nav_from_container(container) -> float | None:
     value_elem = container.find(class_="current-nav-value")
     if not value_elem:
@@ -93,7 +112,7 @@ def extract_nav(html: str, target: NavTarget) -> float | None:
 
 
 def main() -> None:
-    html_cache: dict[str, str] = {}
+    html_cache: dict[str, str | None] = {}
     missing_required: list[str] = []
 
     with sync_playwright() as p:
@@ -113,16 +132,24 @@ def main() -> None:
                 if url not in html_cache:
                     try:
                         page.goto(url, wait_until="domcontentloaded", timeout=45000)
-                        page.wait_for_selector(target.wait_selector, timeout=20000)
-                        page.wait_for_load_state("networkidle", timeout=10000)
-                    except PlaywrightTimeoutError:
-                        pass
+                        try:
+                            page.wait_for_selector(target.wait_selector, timeout=20000)
+                        except PlaywrightTimeoutError:
+                            pass
+                        try:
+                            page.wait_for_load_state("networkidle", timeout=10000)
+                        except PlaywrightTimeoutError:
+                            pass
+                        html_cache[url] = safe_page_content(page)
                     except Exception as exc:
                         print(f"[{target.code}] error loading {url}: {exc}")
-                        continue
-                    html_cache[url] = page.content()
+                        html_cache[url] = None
 
-                nav = extract_nav(html_cache[url], target)
+                html = html_cache[url]
+                if not html:
+                    continue
+
+                nav = extract_nav(html, target)
                 if nav is not None:
                     with open(target.output_file, "w", encoding="utf-8") as f:
                         f.write(f"{nav}\n")
